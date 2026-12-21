@@ -1,0 +1,50 @@
+# sealos-net: package mirrors (generated from .sealos/Dockerfile.agent); do not edit
+FROM node:22-bookworm-slim AS builder
+ENV npm_config_registry=https://registry.npmmirror.com
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
+
+FROM node:22-bookworm-slim AS runtime
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debian.sources; fi; \
+    if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then sed -i 's@//archive.ubuntu.com@//mirrors.aliyun.com@g; s@//security.ubuntu.com@//mirrors.aliyun.com@g' /etc/apt/sources.list.d/ubuntu.sources; fi; \
+    if [ -f /etc/apt/sources.list ]; then sed -i 's/deb.debian.org/mirrors.aliyun.com/g; s@//archive.ubuntu.com@//mirrors.aliyun.com@g; s@//security.ubuntu.com@//mirrors.aliyun.com@g' /etc/apt/sources.list; fi
+ENV npm_config_registry=https://registry.npmmirror.com
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    ffmpeg \
+    git \
+    ripgrep \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --omit=dev && \
+    npm install -g @anthropic-ai/claude-code
+
+COPY --from=builder /app/dist ./dist
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    DATA_DIR=/data \
+    HOME=/data \
+    IS_SANDBOX=1 \
+    GIT_TERMINAL_PROMPT=0 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+RUN mkdir -p /data/workspace
+
+EXPOSE 3000
+
+CMD ["node", "dist/index.js"]
