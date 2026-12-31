@@ -26,6 +26,8 @@ export interface AppConfig {
   asrApiUrl: string;
   asrApiKey: string;
   asrModel: string;
+  /** Bearer token for the aomi bridge; empty disables it. */
+  aomiBridgeToken: string;
 }
 
 export function loadConfig(): AppConfig {
@@ -50,5 +52,6 @@ export function loadConfig(): AppConfig {
     ).trim(),
     asrApiKey: (process.env.ASR_API_KEY || '').trim(),
     asrModel: (process.env.ASR_MODEL || 'FunAudioLLM/SenseVoiceSmall').trim(),
+    aomiBridgeToken: (process.env.AOMI_BRIDGE_TOKEN || '').trim(),
   };
 }

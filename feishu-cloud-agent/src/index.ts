@@ -3,6 +3,7 @@ import { loadConfig } from './config.js';
 import { AgentDispatcher } from './dispatcher.js';
 import { FeishuBridge } from './feishu.js';
 import { SessionStore } from './store.js';
+import { EventJournal, handleBridgeRequest } from './bridge.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -14,6 +15,8 @@ async function main(): Promise<void> {
   });
 
   const dispatcher = new AgentDispatcher(config, store);
+  const journal = new EventJournal(config.dataDir, Boolean(config.aomiBridgeToken));
+  dispatcher.setJournal(journal);
   const availability = await dispatcher.getAvailability();
   console.log('[boot] harness availability:', availability);
 
@@ -27,7 +30,30 @@ async function main(): Promise<void> {
     );
   }
 
+  journal.record({
+    type: 'boot',
+    meta: { bridgeEnabled: Boolean(config.aomiBridgeToken), availability },
+  });
+
   const server = http.createServer((req, res) => {
+    void handleBridgeRequest(req, res, {
+      token: config.aomiBridgeToken,
+      journal,
+      dispatcher,
+      createReply: feishuBridge ? (chatId) => feishuBridge!.createReply(chatId) : null,
+    })
+      .then((handled) => {
+        if (handled) return;
+        handleHealth(req, res);
+      })
+      .catch((err) => {
+        console.error('[bridge] request handler error:', err);
+        if (!res.headersSent) res.writeHead(500);
+        res.end('Internal Server Error');
+      });
+  });
+
+  function handleHealth(req: http.IncomingMessage, res: http.ServerResponse): void {
     if (req.url === '/healthz' || req.url === '/') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
@@ -43,7 +69,7 @@ async function main(): Promise<void> {
     }
     res.writeHead(404);
     res.end('Not Found');
-  });
+  }
 
   server.listen(config.port, '0.0.0.0', () => {
     console.log(`[boot] health server listening on http://0.0.0.0:${config.port}/healthz`);
