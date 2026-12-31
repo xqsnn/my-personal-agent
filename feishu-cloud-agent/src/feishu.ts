@@ -9,6 +9,34 @@ const MAX_CHUNK_LEN = 3500;
 const MAX_CARD_LEN = 8000;
 const PATCH_INTERVAL_MS = 600;
 const DEDUP_MAX_SIZE = 500;
+const META_CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+interface MentionItem {
+  key?: string;
+  name?: string;
+  id?: {
+    open_id?: string;
+    user_id?: string;
+    union_id?: string;
+  };
+}
+
+function resolveMentions(text: string, mentions?: MentionItem[]): string {
+  let result = text;
+  if (mentions && mentions.length > 0) {
+    for (const m of mentions) {
+      if (m.key && m.name) {
+        result = result.split(m.key).join(`@${m.name}`);
+      }
+    }
+  }
+  return result.replace(/@_user_\d+\s*/g, '').trim();
+}
 
 function buildMarkdownCard(content: string): string {
   return JSON.stringify({
@@ -54,7 +82,10 @@ interface PostBody {
   content?: PostElement[][];
 }
 
-function parsePostContent(rawContent: string): { text: string; imageKeys: string[] } {
+function parsePostContent(
+  rawContent: string,
+  mentions?: MentionItem[],
+): { text: string; imageKeys: string[] } {
   const parsed = JSON.parse(rawContent) as Record<string, unknown>;
   const body: PostBody =
     (parsed.zh_cn as PostBody) ||
@@ -83,7 +114,7 @@ function parsePostContent(rawContent: string): { text: string; imageKeys: string
   }
 
   return {
-    text: lines.join('\n').replace(/@_user_\d+\s*/g, '').trim(),
+    text: resolveMentions(lines.join('\n'), mentions),
     imageKeys,
   };
 }
@@ -95,6 +126,8 @@ export class FeishuBridge {
   private readonly dispatcher: AgentDispatcher;
   private readonly uploadsDir: string;
   private readonly seenMessageIds = new Set<string>();
+  private readonly userNameCache = new Map<string, CacheEntry<string | null>>();
+  private readonly chatNameCache = new Map<string, CacheEntry<string | null>>();
   private connected = false;
 
   constructor(config: AppConfig, dispatcher: AgentDispatcher) {
@@ -239,17 +272,100 @@ export class FeishuBridge {
     }
   }
 
+  private async getUserName(openId: string): Promise<string | null> {
+    const cached = this.userNameCache.get(openId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+    try {
+      const resp = await this.client.contact.user.get({
+        path: { user_id: openId },
+        params: { user_id_type: 'open_id' },
+      });
+      const name = resp?.data?.user?.name || resp?.data?.user?.en_name || null;
+      this.userNameCache.set(openId, { value: name, expiresAt: Date.now() + META_CACHE_TTL_MS });
+      return name;
+    } catch (err) {
+      console.warn(`[feishu] failed to fetch user name for ${openId}:`, err);
+      this.userNameCache.set(openId, { value: null, expiresAt: Date.now() + META_CACHE_TTL_MS });
+      return null;
+    }
+  }
+
+  private async getChatName(chatId: string): Promise<string | null> {
+    const cached = this.chatNameCache.get(chatId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+    try {
+      const resp = await this.client.im.chat.get({
+        path: { chat_id: chatId },
+      });
+      const name = resp?.data?.name || null;
+      this.chatNameCache.set(chatId, { value: name, expiresAt: Date.now() + META_CACHE_TTL_MS });
+      return name;
+    } catch (err) {
+      console.warn(`[feishu] failed to fetch chat name for ${chatId}:`, err);
+      this.chatNameCache.set(chatId, { value: null, expiresAt: Date.now() + META_CACHE_TTL_MS });
+      return null;
+    }
+  }
+
+  private async buildContextHeader(params: {
+    chatId: string;
+    chatType?: string;
+    senderOpenId?: string;
+    senderUserId?: string;
+    senderType?: string;
+  }): Promise<string> {
+    const { chatId, chatType, senderOpenId, senderUserId, senderType } = params;
+    const isGroup = chatType === 'group';
+
+    const [chatName, userName] = await Promise.all([
+      isGroup ? this.getChatName(chatId) : Promise.resolve(null),
+      senderOpenId ? this.getUserName(senderOpenId) : Promise.resolve(null),
+    ]);
+
+    let sourcePart: string;
+    if (isGroup) {
+      sourcePart = chatName
+        ? `群聊「${chatName}」(chat_id: ${chatId})`
+        : `群聊 (chat_id: ${chatId})`;
+    } else if (chatType === 'p2p') {
+      sourcePart = `私聊 (chat_id: ${chatId})`;
+    } else {
+      sourcePart = `${chatType || '未知会话'} (chat_id: ${chatId})`;
+    }
+
+    const idParts: string[] = [];
+    if (senderOpenId) idParts.push(`open_id: ${senderOpenId}`);
+    if (senderUserId) idParts.push(`user_id: ${senderUserId}`);
+    const idSuffix = idParts.length > 0 ? ` (${idParts.join(', ')})` : '';
+
+    let senderPart: string;
+    if (userName) {
+      senderPart = `${userName}${idSuffix}`;
+    } else if (idParts.length > 0) {
+      senderPart = idParts.join(', ');
+    } else {
+      senderPart = senderType || 'unknown';
+    }
+
+    return `[消息来源: ${sourcePart} | 发送者: ${senderPart}]`;
+  }
+
   private async buildPrompt(
     messageId: string,
     messageType: string | undefined,
     rawContent: string | undefined,
+    mentions?: MentionItem[],
   ): Promise<string | null> {
     if (!rawContent) return null;
 
     if (messageType === 'text') {
       try {
         const parsed = JSON.parse(rawContent) as { text?: string };
-        return (parsed.text ?? '').replace(/@_user_\d+\s*/g, '').trim() || null;
+        return resolveMentions(parsed.text ?? '', mentions) || null;
       } catch {
         return rawContent.trim() || null;
       }
@@ -274,7 +390,7 @@ export class FeishuBridge {
     }
 
     if (messageType === 'post') {
-      const { text, imageKeys } = parsePostContent(rawContent);
+      const { text, imageKeys } = parsePostContent(rawContent, mentions);
       const savedPaths: string[] = [];
       for (const key of imageKeys) {
         savedPaths.push(await this.downloadResource(messageId, key, 'image', 'png'));
@@ -408,6 +524,7 @@ export class FeishuBridge {
     const eventDispatcher = new lark.EventDispatcher({}).register({
       'im.message.receive_v1': async (data) => {
         const msg = data?.message;
+        const sender = data?.sender;
         const messageId = msg?.message_id;
         const chatId = msg?.chat_id;
         if (!messageId || !chatId) return;
@@ -416,9 +533,14 @@ export class FeishuBridge {
           return;
         }
 
-        let prompt: string | null = null;
+        let body: string | null = null;
         try {
-          prompt = await this.buildPrompt(messageId, msg.message_type, msg.content);
+          body = await this.buildPrompt(
+            messageId,
+            msg.message_type,
+            msg.content,
+            msg.mentions as MentionItem[] | undefined,
+          );
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           console.error(`[feishu] failed to parse/download msg=${messageId}:`, err);
@@ -429,7 +551,7 @@ export class FeishuBridge {
           return;
         }
 
-        if (!prompt) {
+        if (!body) {
           await this.sendText(
             chatId,
             `暂不支持该消息类型（${msg.message_type ?? 'unknown'}），目前支持文本、语音、图片和图文混排消息。`,
@@ -437,8 +559,17 @@ export class FeishuBridge {
           return;
         }
 
+        const header = await this.buildContextHeader({
+          chatId,
+          chatType: msg.chat_type,
+          senderOpenId: sender?.sender_id?.open_id,
+          senderUserId: sender?.sender_id?.user_id,
+          senderType: sender?.sender_type,
+        });
+        const prompt = `${header}\n${body}`;
+
         console.log(
-          `[feishu] recv chat=${chatId} msg=${messageId} type=${msg.message_type} len=${prompt.length}`,
+          `[feishu] recv chat=${chatId} chatType=${msg.chat_type ?? 'unknown'} sender=${sender?.sender_id?.open_id ?? 'unknown'} msg=${messageId} type=${msg.message_type} len=${prompt.length}`,
         );
         this.dispatcher.enqueue(chatId, prompt, () => this.createStreamingReply(chatId));
       },
