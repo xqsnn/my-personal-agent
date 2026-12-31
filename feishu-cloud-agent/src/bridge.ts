@@ -38,16 +38,21 @@ function truncate(text: string): string {
 
 export class EventJournal {
   private readonly dir: string;
+  private readonly enabled: boolean;
   private counter = 0;
+  private lastSeq = 0;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, enabled: boolean) {
     this.dir = path.join(dataDir, 'host', 'events');
+    this.enabled = enabled;
   }
 
   record(event: Omit<BridgeEvent, 'seq' | 'ts'>): void {
+    // No token configured: bridge fully off, including journaling.
+    if (!this.enabled) return;
     const now = new Date();
     const entry: BridgeEvent = {
-      seq: now.getTime() * 1000 + (this.counter++ % 1000),
+      seq: (this.lastSeq = Math.max(now.getTime() * 1000 + (this.counter++ % 1000), this.lastSeq + 1)),
       ts: now.toISOString(),
       ...event,
       text: event.text === undefined ? undefined : truncate(event.text),
@@ -138,7 +143,14 @@ export async function handleBridgeRequest(
   res: http.ServerResponse,
   deps: BridgeDeps,
 ): Promise<boolean> {
-  const url = new URL(req.url ?? '/', 'http://localhost');
+  let url: URL;
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost');
+  } catch {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return true;
+  }
   if (!url.pathname.startsWith('/aomi/')) return false;
 
   // Disabled or unauthenticated: indistinguishable from "no such route".
@@ -176,7 +188,7 @@ export async function handleBridgeRequest(
     }
     deps.journal.record({ type: 'task', chatId, text: instruction });
     const prompt = `[来自 aomi 本体的任务] ${instruction}`;
-    deps.dispatcher.enqueue(chatId, prompt, () => deps.createReply!(chatId));
+    deps.dispatcher.enqueue(chatId, prompt, () => deps.createReply!(chatId), 'bridge');
     sendJson(res, 202, { ok: true, queued: true, chatId });
     return true;
   }

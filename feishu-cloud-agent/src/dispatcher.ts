@@ -41,10 +41,15 @@ export class AgentDispatcher {
     return { claude, hermes, dsh };
   }
 
-  enqueue(chatId: string, text: string, createReply: () => Promise<ReplyHandle>): void {
+  enqueue(
+    chatId: string,
+    text: string,
+    createReply: () => Promise<ReplyHandle>,
+    origin: 'feishu' | 'bridge' = 'feishu',
+  ): void {
     const prev = this.activeQueues.get(chatId) ?? Promise.resolve();
     const next = prev
-      .then(() => this.handleMessage(chatId, text, createReply))
+      .then(() => this.handleMessage(chatId, text, createReply, origin))
       .catch((err) => {
         console.error(`[dispatcher] unhandled error for chat ${chatId}:`, err);
       })
@@ -60,12 +65,22 @@ export class AgentDispatcher {
     chatId: string,
     rawText: string,
     createReply: () => Promise<ReplyHandle>,
+    origin: 'feishu' | 'bridge' = 'feishu',
   ): Promise<void> {
     const text = rawText.trim();
     if (!text) return;
 
-    this.journal?.record({ type: 'inbound', chatId, text });
-    const innerReply = await createReply();
+    if (origin === 'feishu') {
+      this.journal?.record({ type: 'inbound', chatId, text });
+    }
+    let innerReply: ReplyHandle;
+    try {
+      innerReply = await createReply();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.journal?.record({ type: 'error', chatId, text: `createReply failed: ${message}` });
+      throw err;
+    }
     const reply: ReplyHandle = {
       update: (t) => innerReply.update(t),
       finish: async (t) => {

@@ -15,7 +15,7 @@ async function main(): Promise<void> {
   });
 
   const dispatcher = new AgentDispatcher(config, store);
-  const journal = new EventJournal(config.dataDir);
+  const journal = new EventJournal(config.dataDir, Boolean(config.aomiBridgeToken));
   dispatcher.setJournal(journal);
   const availability = await dispatcher.getAvailability();
   console.log('[boot] harness availability:', availability);
@@ -41,10 +41,16 @@ async function main(): Promise<void> {
       journal,
       dispatcher,
       createReply: feishuBridge ? (chatId) => feishuBridge!.createReply(chatId) : null,
-    }).then((handled) => {
-      if (handled) return;
-      handleHealth(req, res);
-    });
+    })
+      .then((handled) => {
+        if (handled) return;
+        handleHealth(req, res);
+      })
+      .catch((err) => {
+        console.error('[bridge] request handler error:', err);
+        if (!res.headersSent) res.writeHead(500);
+        res.end('Internal Server Error');
+      });
   });
 
   function handleHealth(req: http.IncomingMessage, res: http.ServerResponse): void {
