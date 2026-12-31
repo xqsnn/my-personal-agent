@@ -447,6 +447,11 @@ export class FeishuBridge {
     });
   }
 
+  /** Public wrapper so the aomi bridge can queue tasks with normal replies. */
+  createReply(chatId: string): Promise<ReplyHandle> {
+    return this.createStreamingReply(chatId);
+  }
+
   private async createStreamingReply(chatId: string): Promise<ReplyHandle> {
     const cardMessageId = await this.sendCard(chatId, '✨ aomi 正在思考中...');
     let lastPatchedAt = 0;

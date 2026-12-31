@@ -4,6 +4,7 @@ import { DshAdapter } from './harnesses/dsh.js';
 import { HermesAdapter } from './harnesses/hermes.js';
 import type { HarnessAdapter, HarnessName } from './harnesses/types.js';
 import type { SessionStore } from './store.js';
+import type { EventJournal } from './bridge.js';
 
 export interface ReplyHandle {
   update(text: string): Promise<void>;
@@ -15,6 +16,11 @@ export class AgentDispatcher {
   private readonly store: SessionStore;
   private readonly adapters: Record<HarnessName, HarnessAdapter>;
   private readonly activeQueues = new Map<string, Promise<void>>();
+  private journal: EventJournal | null = null;
+
+  setJournal(journal: EventJournal): void {
+    this.journal = journal;
+  }
 
   constructor(config: AppConfig, store: SessionStore) {
     this.config = config;
@@ -58,7 +64,15 @@ export class AgentDispatcher {
     const text = rawText.trim();
     if (!text) return;
 
-    const reply = await createReply();
+    this.journal?.record({ type: 'inbound', chatId, text });
+    const innerReply = await createReply();
+    const reply: ReplyHandle = {
+      update: (t) => innerReply.update(t),
+      finish: async (t) => {
+        this.journal?.record({ type: 'outbound', chatId, text: t });
+        await innerReply.finish(t);
+      },
+    };
 
     if (text.startsWith('/')) {
       const cmdReply = await this.handleCommand(chatId, text);
@@ -90,6 +104,7 @@ export class AgentDispatcher {
       await reply.finish(result.text);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      this.journal?.record({ type: 'error', chatId, text: message });
       await reply.finish(`❌ [${adapter.displayName}] ${message}`);
     }
   }
